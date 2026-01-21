@@ -76,13 +76,42 @@ int get_tcp_socket_info(pid_t pid, int fd, tcp_socket_info_t *info) {
     // Access the TCP info through the union
     struct tcp_sockinfo *tcp = (struct tcp_sockinfo *)&si.psi.soi_proto;
 
-    // Get local address (IPv4)
-    info->local_addr = tcp->tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr;
-    info->local_port = tcp->tcpsi_ini.insi_lport;
+    // Check address family - support both IPv4 and IPv6
+    int family = si.psi.soi_family;
 
-    // Get remote address (IPv4)
-    info->remote_addr = tcp->tcpsi_ini.insi_faddr.ina_46.i46a_addr4.s_addr;
-    info->remote_port = tcp->tcpsi_ini.insi_fport;
+    if (family == AF_INET) {
+        // IPv4 socket
+        info->local_addr = tcp->tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr;
+        info->local_port = tcp->tcpsi_ini.insi_lport;
+        info->remote_addr = tcp->tcpsi_ini.insi_faddr.ina_46.i46a_addr4.s_addr;
+        info->remote_port = tcp->tcpsi_ini.insi_fport;
+    } else if (family == AF_INET6) {
+        // IPv6 socket - check if it's IPv4-mapped
+        struct in6_addr *laddr6 = &tcp->tcpsi_ini.insi_laddr.ina_6;
+        struct in6_addr *faddr6 = &tcp->tcpsi_ini.insi_faddr.ina_6;
+
+        // Check for IPv4-mapped IPv6 address (::ffff:x.x.x.x)
+        if (IN6_IS_ADDR_V4MAPPED(laddr6)) {
+            // Extract IPv4 part from the last 4 bytes
+            info->local_addr = *(uint32_t*)&laddr6->s6_addr[12];
+        } else {
+            // Pure IPv6 - store as 0 for now (won't match IPv4 queries)
+            info->local_addr = 0;
+        }
+
+        if (IN6_IS_ADDR_V4MAPPED(faddr6)) {
+            info->remote_addr = *(uint32_t*)&faddr6->s6_addr[12];
+        } else {
+            info->remote_addr = 0;
+        }
+
+        info->local_port = tcp->tcpsi_ini.insi_lport;
+        info->remote_port = tcp->tcpsi_ini.insi_fport;
+    } else {
+        // Unknown family
+        info->is_tcp = 0;
+        return 1;
+    }
 
     return 1;
 }
@@ -90,7 +119,6 @@ int get_tcp_socket_info(pid_t pid, int fd, tcp_socket_info_t *info) {
 import "C"
 
 import (
-	"encoding/binary"
 	"fmt"
 	"net"
 	"unsafe"
@@ -116,8 +144,11 @@ func FindProcessByConnection(clientIP string, clientPort int) (*ConnectionInfo, 
 		targetIP = v4
 	}
 
-	// Convert target IP to uint32 for comparison (network byte order)
-	targetIPUint := binary.BigEndian.Uint32(targetIP.To4())
+	// Convert target IP to uint32 for comparison
+	// Note: macOS kernel stores socket addresses in host byte order (little-endian on ARM/x86)
+	// So we convert our target IP to little-endian uint32 for comparison
+	ipBytes := targetIP.To4()
+	targetIPUint := uint32(ipBytes[0]) | uint32(ipBytes[1])<<8 | uint32(ipBytes[2])<<16 | uint32(ipBytes[3])<<24
 
 	// Get all PIDs
 	var pids *C.pid_t
@@ -206,4 +237,58 @@ func getProcessInfo(pid int) *ConnectionInfo {
 // ntohs converts network byte order to host byte order (16-bit)
 func ntohs(n uint16) uint16 {
 	return (n>>8)&0xff | (n&0xff)<<8
+}
+
+// DebugProcessSockets prints all TCP sockets for a given PID (for debugging)
+func DebugProcessSockets(pid int) {
+	fdCount := C.get_fd_count(C.pid_t(pid))
+	if fdCount <= 0 {
+		fmt.Printf("PID %d: no file descriptors or access denied\n", pid)
+		return
+	}
+
+	fds := make([]C.struct_proc_fdinfo, fdCount)
+	actualCount := C.get_fd_info(C.pid_t(pid), &fds[0], fdCount)
+	if actualCount <= 0 {
+		fmt.Printf("PID %d: failed to get FD info\n", pid)
+		return
+	}
+
+	numFds := actualCount / C.int(C.sizeof_struct_proc_fdinfo)
+	fmt.Printf("PID %d: %d file descriptors\n", pid, numFds)
+
+	for j := C.int(0); j < numFds; j++ {
+		fd := fds[j]
+
+		if fd.proc_fdtype != C.PROX_FDTYPE_SOCKET {
+			continue
+		}
+
+		var tcpInfo C.tcp_socket_info_t
+		if C.get_tcp_socket_info(C.pid_t(pid), C.int(fd.proc_fd), &tcpInfo) == 0 {
+			fmt.Printf("  FD %d: socket (failed to get info)\n", fd.proc_fd)
+			continue
+		}
+
+		if tcpInfo.is_tcp == 0 {
+			fmt.Printf("  FD %d: non-TCP socket\n", fd.proc_fd)
+			continue
+		}
+
+		localPort := ntohs(uint16(tcpInfo.local_port))
+		remotePort := ntohs(uint16(tcpInfo.remote_port))
+
+		// Convert uint32 to IP
+		localIP := uint32ToIP(uint32(tcpInfo.local_addr))
+		remoteIP := uint32ToIP(uint32(tcpInfo.remote_addr))
+
+		fmt.Printf("  FD %d: TCP %s:%d -> %s:%d\n",
+			fd.proc_fd, localIP, localPort, remoteIP, remotePort)
+	}
+}
+
+// uint32ToIP converts a network byte order uint32 to IP string
+func uint32ToIP(ip uint32) string {
+	return fmt.Sprintf("%d.%d.%d.%d",
+		byte(ip), byte(ip>>8), byte(ip>>16), byte(ip>>24))
 }
